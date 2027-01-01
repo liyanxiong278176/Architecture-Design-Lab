@@ -1,0 +1,10 @@
+.lab/
+target/
+node_modules/
+dist/
+__pycache__/
+*.pyc
+*.log
+.idea/
+.vscode/
+*.mp4
