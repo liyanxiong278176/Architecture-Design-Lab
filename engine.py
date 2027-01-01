@@ -7,6 +7,17 @@ import time
 import urllib.request as url
 from pathlib import Path
 
+from topology import (
+    kind,
+    instances,
+    linked,
+    parent,
+    routes,
+    wiring,
+    validate as validate,
+)
+from course import catalog as catalog
+
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / ".lab"
 DATA.mkdir(exist_ok=True)
@@ -15,36 +26,10 @@ PROJECT = "lunchdesignlab"
 COMPOSE = (
     ["docker-compose"] if shutil.which("docker-compose") else ["docker", "compose"]
 )
-PORTS = dict(
+DEFAULT_PORTS = dict(
     api=18771, api2=18772, menu=18773, worker=18774, lb=18770, prom=18775, jaeger=18776
 )
-MODELS = [
-    "load",
-    "api",
-    "db",
-    "lb",
-    "api2",
-    "redis",
-    "replica",
-    "shard",
-    "store",
-    "queue",
-    "worker",
-    "menu",
-]
-OPTIONS = [
-    "scale",
-    "index",
-    "cache",
-    "shared",
-    "fresh",
-    "hash",
-    "thumb",
-    "edge",
-    "dedup",
-    "limit",
-    "breaker",
-]
+PORTS = DEFAULT_PORTS.copy()
 SCENARIOS = [
     "results",
     "mixed",
@@ -55,163 +40,21 @@ SCENARIOS = [
     "repeat",
     "burst",
     "menu",
+    "restaurants",
 ]
-STEPS = [
-    (
-        "单机与扩容",
-        "给投票服务更多 CPU",
-        "单实例忙于并发请求时，把 CPU 上限从 0.5 核提升到 1.5 核，检查吞吐与尾延迟。",
-        "results",
-        "rps",
-        "",
-        "scale",
-    ),
-    (
-        "负载均衡与会话",
-        "让两个实例共享会话",
-        "加入 Nginx、第二个实例和 Redis，让同一用户切换实例后仍保留访问次数。",
-        "session",
-        "rps",
-        "",
-        "lb api2 redis shared",
-    ),
-    (
-        "索引与缓存",
-        "用 Redis 缓存投票结果",
-        "大家反复刷新票数，数据库重复扫描投票记录。给小组建索引，缓存结果 5 秒，投票后立即清除。",
-        "results",
-        "reads",
-        "lb api2",
-        "index redis cache",
-    ),
-    (
-        "读写分离与分片",
-        "分散主库的读写压力",
-        "按组路由至两个主库。主库一的查询可走流复制副本，刚投票的成员短时间内读主库。",
-        "mixed",
-        "db",
-        "index redis",
-        "replica shard hash fresh",
-    ),
-    (
-        "图片存储与分发",
-        "降低图片回源开销",
-        "把菜单图从数据库迁往 MinIO，生成预览图并用 Nginx 在本机缓存。单机仅验证回源和流量。",
-        "photo",
-        "avgBytes",
-        "lb",
-        "store thumb edge",
-    ),
-    (
-        "异步通知",
-        "让关票不必等待所有通知",
-        "原来逐个写入收件箱。改为 RabbitMQ 投递、消费者拆分并发送。对照响应耗时与实际送达数。",
-        "close",
-        "p95",
-        "index",
-        "queue worker",
-    ),
-    (
-        "幂等与去重",
-        "断网重发也只记一票",
-        "每个操作连续提交两次。用唯一约束、更新写入和请求凭据避免重复计票，仍允许主动改票。",
-        "repeat",
-        "duplicates",
-        "index",
-        "dedup",
-    ),
-    (
-        "按用户限流",
-        "隔离高频访问者",
-        "一半请求来自同一身份。每人最多积攒 10 个令牌，每秒恢复 1 个。观察 429 和其余用户的延迟。",
-        "burst",
-        "normal",
-        "index redis",
-        "limit",
-    ),
-    (
-        "熔断与可观测性",
-        "餐厅服务中断时仍能展示菜单",
-        "在同一时间段暂停餐厅容器。对比超时、退避重试和熔断降级，检查 P99 与降级次数。",
-        "menu",
-        "p99",
-        "menu",
-        "breaker",
-    ),
-]
-
-
-def wiring(names):
-    a = set(names)
-    links = {("load", "lb" if "lb" in a else "api")}
-    for instance in a & {"api", "api2"}:
-        if "lb" in a:
-            links.add(("lb", instance))
-        for target in a & {"db", "redis", "replica", "shard", "store", "queue", "menu"}:
-            links.add((instance, target))
-    if "worker" in a:
-        links |= {("queue", "worker"), ("worker", "db")}
-    return sorted("-".join(pair) for pair in links)
 
 
 def plan(features):
+    from topology import OPTIONS
+
     items = set(features.split()) | {"load", "api", "db"}
-    nodes = [n for n in MODELS if n in items]
+    nodes = sorted(items - set(OPTIONS))
     return dict(
         nodes=nodes,
         edges=wiring(nodes),
         options=sorted(items - set(nodes)),
         positions={},
     )
-
-
-def catalog():
-    return [
-        dict(
-            label=l,
-            title=t,
-            desc=d,
-            scenario=s,
-            goal=g,
-            before=plan(b),
-            after=plan(b + " " + a),
-        )
-        for l, t, d, s, g, b, a in STEPS
-    ]
-
-
-def validate(p):
-    nodes, edges, opts = (p[k] for k in ("nodes", "edges", "options"))
-    if any(
-        not isinstance(x, list) or len(set(x)) != len(x) for x in (nodes, edges, opts)
-    ):
-        raise ValueError("节点、连接和优化不能重复")
-    if set(nodes) - set(MODELS) or set(opts) - set(OPTIONS):
-        raise ValueError("未知组件或优化")
-    features = set(nodes + opts)
-    for key, needs in dict(
-        load="api db",
-        api2="lb",
-        shared="redis",
-        cache="redis",
-        fresh="replica redis",
-        hash="shard",
-        queue="worker",
-        worker="queue",
-        limit="redis",
-        breaker="menu",
-        edge="lb",
-    ).items():
-        if key in features and not set(needs.split()) <= features:
-            raise ValueError(f"{key} 依赖 {needs}")
-    if not {"load", "api", "db"} <= features:
-        raise ValueError("至少需要压测用户、投票服务和主数据库")
-    expected = set(wiring(nodes))
-    if set(edges) - expected:
-        raise ValueError("不支持的路径 " + ", ".join(sorted(set(edges) - expected)))
-    if expected - set(edges):
-        raise ValueError("请连接 " + ", ".join(sorted(expected - set(edges))))
-    return features
 
 
 def compose(*args, timeout=240):
@@ -241,23 +84,9 @@ def down():
         compose("down", "-v", "--remove-orphans", timeout=120)
 
 
-def deploy(p, progress=print):
-    choices = validate(p)
-    down()
-    services = {}
-
-    def add(name, image, port=None, **kwargs):
-        obj = dict(image=image, **kwargs)
-        if port:
-            obj["ports"] = [f"127.0.0.1:{PORTS[name]}:{port}"]
-        services[name] = obj
-        return obj
-
-    def check(cmd):
-        return dict(test=["CMD-SHELL", cmd], interval="2s", timeout="3s", retries=45)
-
+def postgres_services(p, add, check, directory):
     pg = dict(POSTGRES_USER="lab", POSTGRES_PASSWORD="local-lab", POSTGRES_DB="lunch")
-    for name in choices & {"db", "shard"}:
+    for name in instances(p, "db"):
         add(
             name,
             "postgres:17-alpine",
@@ -266,18 +95,22 @@ def deploy(p, progress=print):
             healthcheck=check("pg_isready -h 127.0.0.1 -U lab -d lunch"),
             volumes=["./replication.sh:/docker-entrypoint-initdb.d/replication.sh:ro"],
         )
-    (DATA / "replication.sh").write_text(
+    (directory / "replication.sh").write_text(
         '#!/bin/sh\necho "host replication lab all scram-sha-256" >> "$PGDATA/pg_hba.conf"\n',
         encoding="utf8",
         newline="\n",
     )
-    healthy = lambda key: {key: {"condition": "service_healthy"}}
-    if "replica" in choices:
+
+    def healthy(key):
+        return {key: {"condition": "service_healthy"}}
+
+    for name in instances(p, "replica"):
+        source = parent(p, name)
         add(
-            "replica",
+            name,
             "postgres:17-alpine",
             user="postgres",
-            depends_on=healthy("db"),
+            depends_on=healthy(source),
             mem_limit="400m",
             environment={
                 "PGPASSWORD": "local-lab",
@@ -286,20 +119,39 @@ def deploy(p, progress=print):
             entrypoint=[
                 "sh",
                 "-ec",
-                'if [ ! -f "$$PGDATA/PG_VERSION" ]; then pg_basebackup -h db -U lab -D "$$PGDATA" -R -X stream; fi; exec postgres -D "$$PGDATA"',
+                'if [ ! -f "$$PGDATA/PG_VERSION" ]; then pg_basebackup -h %s -U lab -D "$$PGDATA" -R -X stream; fi; exec postgres -D "$$PGDATA"'
+                % source,
             ],
             healthcheck=check("pg_isready -h 127.0.0.1 -U lab -d lunch"),
         )
-    if "redis" in choices:
+
+
+def deploy(p, progress=print):
+    choices = validate(p)
+    down()
+    services = {}
+
+    def add(name, image, port=None, **kwargs):
+        obj = dict(image=image, **kwargs)
+        if port:
+            obj["ports"] = [f"127.0.0.1:{DEFAULT_PORTS.get(name, '')}:{port}"]
+        services[name] = obj
+        return obj
+
+    def check(cmd):
+        return dict(test=["CMD-SHELL", cmd], interval="2s", timeout="3s", retries=45)
+
+    postgres_services(p, add, check, DATA)
+    for name in instances(p, "redis"):
         add(
-            "redis",
+            name,
             "redis:7-alpine",
             mem_limit="160m",
             healthcheck=check("redis-cli ping | grep PONG"),
         )
-    if "store" in choices:
+    for name in instances(p, "store"):
         add(
-            "store",
+            name,
             "bitnamilegacy/minio:latest",
             entrypoint=["minio", "server", "/tmp/images"],
             environment=dict(
@@ -307,9 +159,9 @@ def deploy(p, progress=print):
             ),
             mem_limit="512m",
         )
-    if "queue" in choices:
+    for name in instances(p, "queue"):
         add(
-            "queue",
+            name,
             "rabbitmq:4-management-alpine",
             mem_limit="512m",
             environment=dict(
@@ -326,7 +178,7 @@ def deploy(p, progress=print):
         mem_limit="300m",
         environment=dict(COLLECTOR_OTLP_ENABLED="true", MEMORY_MAX_TRACES="1500"),
     )
-    apps = sorted(choices & {"api", "api2", "menu", "worker"})
+    apps = [n for n in p["nodes"] if kind(n) in ("api", "menu", "worker")]
     deps = {
         s: {"condition": "service_healthy"}
         for s, v in services.items()
@@ -339,8 +191,13 @@ def deploy(p, progress=print):
             8080,
             mem_limit="460m",
             cpus=(1.5 if "scale" in choices else 0.5) if name.startswith("api") else 1,
-            depends_on=deps if name != "menu" else {},
-            environment=dict(NODE=name, FEATURES=",".join(sorted(choices))),
+            depends_on=deps if kind(name) != "menu" else {},
+            environment=dict(
+                NODE=name,
+                ROLE=kind(name),
+                FEATURES=",".join(p["options"]),
+                ROUTES=json.dumps(routes(p, name)),
+            ),
             volumes=["../service/target/lab.jar:/opt/lab.jar:ro"],
             command=[
                 "java",
@@ -352,10 +209,9 @@ def deploy(p, progress=print):
                 "/opt/lab.jar",
             ],
         )
-    if "lb" in choices:
+    for balancer in instances(p, "lb"):
         config = """proxy_cache_path /tmp/photos levels=1:2 keys_zone=images:5m max_size=64m;
 upstream lunch {
-    server api:8080 max_fails=1 fail_timeout=3s;
     SECOND
 }
 server {
@@ -363,6 +219,7 @@ server {
     client_max_body_size 6m;
     location / {
         proxy_pass http://lunch;
+        proxy_set_header X-Lab-Proxy BALANCER;
         proxy_next_upstream error timeout http_502 http_503;
         proxy_connect_timeout 1s;
         CACHE
@@ -370,10 +227,11 @@ server {
 }
 """.replace(
             "SECOND",
-            "server api2:8080 max_fails=1 fail_timeout=3s;"
-            if "api2" in choices
-            else "",
-        )
+            "\n".join(
+                f"server {n}:8080 weight={p.get('weights', {}).get(n, 1)} max_fails=1 fail_timeout=3s;"
+                for n in linked(p, balancer, "api")
+            ),
+        ).replace("BALANCER", balancer)
         config = config.replace(
             "CACHE",
             """proxy_cache images;
@@ -385,15 +243,15 @@ server {
             if "edge" in choices
             else "",
         )
-        (DATA / "nginx.conf").write_text(
+        (DATA / (balancer + ".conf")).write_text(
             "map $uri $skip { default 1; /photo 0; }\n" + config, encoding="utf8"
         )
         add(
-            "lb",
+            balancer,
             "nginx:alpine",
             80,
             depends_on=[x for x in apps if x.startswith("api")],
-            volumes=["./nginx.conf:/etc/nginx/conf.d/default.conf:ro"],
+            volumes=[f"./{balancer}.conf:/etc/nginx/conf.d/default.conf:ro"],
         )
     config = {
         "global": {"scrape_interval": "1s", "scrape_timeout": "900ms"},
@@ -416,7 +274,16 @@ server {
     FILE.write_text(json.dumps({"services": services}), encoding="utf8")
     progress("启动容器，等待依赖就绪")
     compose("up", "-d", "--remove-orphans")
-    wait(apps + (["lb"] if "lb" in choices else []) + ["prom", "jaeger"], progress)
+    # Docker assigns an available loopback port to each additional instance.
+    for line in compose("ps", "--format", "json").strip().splitlines():
+        if not line.startswith(("{", "[")):
+            continue
+        rows = json.loads(line)
+        for row in rows if isinstance(rows, list) else [rows]:
+            for pub in row.get("Publishers") or []:
+                if pub.get("PublishedPort") and pub.get("URL") == "127.0.0.1":
+                    PORTS[row["Service"]] = pub["PublishedPort"]
+    wait(apps + instances(p, "lb") + ["prom", "jaeger"], progress)
     for _ in range(15):
         targets = json.loads(get("prom", "/api/v1/targets"))["data"]["activeTargets"]
         if len(targets) == len(apps) and all(v["health"] == "up" for v in targets):

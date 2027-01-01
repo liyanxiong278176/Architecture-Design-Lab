@@ -1,5 +1,6 @@
 package lab;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rabbitmq.client.*;
 import com.zaxxer.hikari.*;
 import io.lettuce.core.*;
@@ -56,9 +57,25 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
     final AtomicBoolean probing = new AtomicBoolean();
     final Map<Integer,Long> sessions = new ConcurrentHashMap<>();
     final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build();
-    RedisCommands<String,String> cache;
-    Channel channel;
-    MinioClient objects;
+    record Routes(List<String> primaries, Map<String,String> replicas, Map<String,List<String>> redis,
+                  List<String> stores, List<String> menus, List<String> queues, Map<String,List<Integer>> groups) {}
+    final String role=System.getenv().getOrDefault("ROLE","api");
+    final Map<String,RedisCommands<String,String>> caches=new HashMap<>();
+    final Map<String,Channel> channels=new LinkedHashMap<>();
+    final Map<String,MinioClient> stores=new LinkedHashMap<>();
+    final Map<Integer,String> overrides=new HashMap<>();
+    final Map<String,List<String>> readers=new HashMap<>();
+    final Map<String,AtomicInteger> rotations=new ConcurrentHashMap<>();
+    Routes routes;
+
+    String rotate(String key,List<String> pool){
+        return pool.get(Math.floorMod(rotations.computeIfAbsent(key,k->new AtomicInteger()).getAndIncrement(),pool.size()));
+    }
+    <T> T redis(String use,String key,String operation,java.util.function.Function<RedisCommands<String,String>,T> action){
+        List<String> pool=routes.redis().get(use);
+        String host=pool.get(Math.floorMod(key.hashCode(),pool.size()));
+        return call(host,operation,()->action.apply(caches.get(host)));
+    }
     volatile boolean ready;
     final SdkTracerProvider provider = SdkTracerProvider.builder()
         .setResource(Resource.create(Attributes.of(AttributeKey.stringKey("service.name"),name)))
@@ -73,6 +90,8 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
         registry.addInterceptor(new HandlerInterceptor(){
             public boolean preHandle(HttpServletRequest req,HttpServletResponse res,Object handler){
                 running.incrementAndGet(); count("request");
+                String proxy=req.getHeader("X-Lab-Proxy");
+                if(proxy!=null && proxy.matches("lb[0-9]*"))count("from_"+proxy);
                 Span span=tracer.spanBuilder(req.getRequestURI()).startSpan();
                 req.setAttribute("span",span);
                 req.setAttribute("scope",span.makeCurrent());
@@ -109,16 +128,13 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
         c.setMaximumPoolSize(10);c.setConnectionTimeout(4000);
         return new JdbcTemplate(new HikariDataSource(c));
     }
-    final TreeMap<Integer,String> ring=new TreeMap<>();
-    { for(int i=0;i<128;i++){ring.put(mix(2000+i),"db");ring.put(mix(3000+i),"shard");} }
-    int mix(int n){return new SplittableRandom(n).nextInt();}
+    ShardRouter router;
     String master(int group){
-        if(!has("shard"))return "db";
-        if(!has("hash"))return group%2==0?"db":"shard";
-        var dest=ring.ceilingEntry(mix(group));
-        return (dest==null?ring.firstEntry():dest).getValue();
+        if(overrides.containsKey(group))return overrides.get(group);
+        return routes.primaries().get(router.index(group));
     }
-    JdbcTemplate db(){return databases.get("db");}
+    String primary(){return routes.primaries().getFirst();}
+    JdbcTemplate db(){return databases.get(primary());}
     void schema(String host,JdbcTemplate j){
         new TransactionTemplate(new DataSourceTransactionManager(j.getDataSource())).executeWithoutResult(tx->{
             j.execute("select pg_advisory_xact_lock(8787)");
@@ -132,24 +148,34 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
                 j.execute("create unique index if not exists one_notice on inbox(g,uid)");
             }
             if(has("index"))j.execute("create index if not exists votes_group on votes(g)");
-            if(j.queryForObject("select count(*) from rounds",Long.class)==0){
+            if(!has("migrated")&&j.queryForObject("select count(*) from rounds",Long.class)==0){
                 j.execute("insert into rounds(g) select generate_series(1,1000)");
-                String where=has("shard")?" where g in ("+java.util.stream.IntStream.rangeClosed(1,1000)
+                String where=routes.primaries().size()>1?" where g in ("+java.util.stream.IntStream.rangeClosed(1,1000)
                     .filter(n->master(n).equals(host)).mapToObj(String::valueOf).collect(java.util.stream.Collectors.joining(","))+")":"";
-                j.execute("insert into votes select g, -u, (u%3)+1 from generate_series(1,1000) g cross join generate_series(1,100) u"+where);
+                if(!where.endsWith("()"))j.execute("insert into votes select g, -u, (u%3)+1 from generate_series(1,1000) g cross join generate_series(1,100) u"+where);
                 j.execute("analyze votes");
             }
         });
     }
     @Override public void run(ApplicationArguments args) throws Exception{
-        if(name.equals("menu")){ready=true;return;}
-        databases.put("db",connect("db"));
-        if(has("shard"))databases.put("shard",connect("shard"));
-        databases.forEach(this::schema);
-        if(has("replica"))databases.put("replica",connect("replica"));
-        if(has("redis"))cache=RedisClient.create("redis://redis:6379").connect().sync();
-        if(has("queue"))messages();
-        if(!name.equals("worker"))photos();
+        if(role.equals("menu")){ready=true;return;}
+        routes=new ObjectMapper().readValue(System.getenv("ROUTES"),Routes.class);
+        routes.groups().forEach((host,groups)->groups.forEach(g->overrides.put(g,host)));
+        int copies=has("hash")?Integer.parseInt(System.getenv().getOrDefault("VIRTUAL_NODES","128")):0;
+        router=new ShardRouter(routes.primaries().size(),copies);
+        for(String host:routes.primaries()){
+            databases.put(host,connect(host));
+        }
+        // Only producers initialise shards. A worker uses the inbox database.
+        if(role.equals("api"))databases.forEach(this::schema);
+        routes.replicas().forEach((host,parent)->{
+            databases.put(host,connect(host));
+            readers.computeIfAbsent(parent,k->new ArrayList<>()).add(host);
+        });
+        for(var pool:routes.redis().values())for(String host:pool)
+            caches.computeIfAbsent(host,h->RedisClient.create("redis://"+h+":6379").connect().sync());
+        for(String host:routes.queues())messages(host);
+        if(role.equals("api"))photos();
         ready=true;
     }
     void check(int g,int uid){
@@ -166,25 +192,38 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
         return 1
         """;
     void limit(int uid){
-        if(has("limit")&&call("redis","令牌桶",()->cache.<Long>eval(LIMIT,ScriptOutputType.INTEGER,"limit:"+uid))==0){
+        if(has("limit")&&redis("limit","limit:"+uid,"令牌桶",cache->cache.<Long>eval(LIMIT,ScriptOutputType.INTEGER,"limit:"+uid))==0){
             count("reject");throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS);
         }
     }
+    String tally(String node,int g){
+        return call(node,"统计票数",()->databases.get(node).queryForMap(
+            "select count(*) filter(where choice=1) as a,count(*) filter(where choice=2) as b,count(*) filter(where choice=3) as c from votes where g=?",g).toString());
+    }
     @GetMapping("/results") String results(@RequestParam int g,@RequestParam int uid){
         check(g,uid);limit(uid);
-        boolean fresh=has("fresh")&&call("redis","写后读",()->cache.exists("fresh:"+g+":"+uid))>0;
+        boolean fresh=has("fresh")&&redis("fresh","fresh:"+g+":"+uid,"写后读",cache->cache.exists("fresh:"+g+":"+uid))>0;
         String key="results:"+g;
         if(has("cache")&&!fresh){
-            String v=call("redis","查票数",()->cache.get(key));
+            String v=redis("cache",key,"查票数",cache->cache.get(key));
             if(v!=null){count("hit");return v;}
         }
-        String node=master(g).equals("db")&&has("replica")&&!fresh?"replica":master(g);
-        String value=call(node,"统计票数",()->databases.get(node).queryForMap(
-            "select count(*) filter(where choice=1) as a,count(*) filter(where choice=2) as b,count(*) filter(where choice=3) as c from votes where g=?",g).toString());
-        if(has("cache")&&!fresh)call("redis","填充缓存",()->cache.setex(key,5,value));
+        String writer=master(g);
+        String node=!fresh&&readers.containsKey(writer)?rotate(writer,readers.get(writer)):writer;
+        String value=readTally(node,writer,g);
+        if(has("cache")&&!fresh)redis("cache",key,"填充缓存",cache->cache.setex(key,5,value));
         return value;
     }
 
+    String readTally(String node,String writer,int g){
+        try {
+            return tally(node,g);
+        } catch (org.springframework.dao.DataAccessException failure) {
+            if(node.equals(writer))throw failure;
+            count("read_fallback");
+            return tally(writer,g);
+        }
+    }
     @PostMapping("/vote") int vote(@RequestParam int g,@RequestParam int uid,@RequestParam int choice,@RequestParam String token){
         check(g,uid);limit(uid);
         if(choice<1||choice>3||token.length()>80||token.isBlank())throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
@@ -204,13 +243,13 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
             j.update("insert into votes values(?,?,?)"+(has("dedup")?" on conflict(uid,g) do update set choice=excluded.choice":""),g,uid,choice);
             return choice;
         }));
-        if(has("cache"))call("redis","清除票数",()->cache.del("results:"+g));
-        if(has("fresh"))call("redis","标记写入",()->cache.setex("fresh:"+g+":"+uid,5,"1"));
+        if(has("cache"))redis("cache","results:"+g,"清除票数",cache->cache.del("results:"+g));
+        if(has("fresh"))redis("fresh","fresh:"+g+":"+uid,"标记写入",cache->cache.setex("fresh:"+g+":"+uid,5,"1"));
         return result;
     }
     @GetMapping("/session") Map<String,Object> session(@RequestParam int uid){
         check(1,uid);
-        long visits=has("shared")?call("redis","共享会话",()->cache.incr("session:"+uid)):sessions.merge(uid,1L,Long::sum);
+        long visits=has("shared")?redis("shared","session:"+uid,"共享会话",cache->cache.incr("session:"+uid)):sessions.merge(uid,1L,Long::sum);
         return Map.of("instance",name,"visits",visits);
     }
 
@@ -225,54 +264,59 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
     }
 
     void deliver(int group,int user){
-        call("db","投递站内通知",()->db().update("insert into inbox(g,uid) values(?,?)"+(has("dedup")?" on conflict do nothing":""),group,user));
+        call(primary(),"投递站内通知",()->db().update("insert into inbox(g,uid) values(?,?)"+(has("dedup")?" on conflict do nothing":""),group,user));
     }
     @PostMapping("/close") String close(@RequestParam int g,@RequestParam int members){
         check(g,members);
         if(members>10000)throw new ResponseStatusException(HttpStatus.BAD_REQUEST);
         String host=master(g);
         if(call(host,"关票",()->databases.get(host).update("update rounds set closed=true where g=? and not closed",g))==0)return "已关票";
-        if(has("queue"))call("queue","提交关票通知",()->publish(g+",0,"+members,0));
+        if(!channels.isEmpty()){
+            String broker=routes.queues().get(g%routes.queues().size());
+            call(broker,"提交关票通知",()->publish(broker,g+",0,"+members,0));
+        }
         else for(int i=1;i<=members;i++)deliver(g,i);
         return "已关票";
     }
-    synchronized boolean publish(String value,int retries){
+    synchronized boolean publish(String host,String value,int retries){
         try{
             var props=new AMQP.BasicProperties.Builder().deliveryMode(2).headers(Map.of("tries",retries)).build();
-            channel.basicPublish("","notifications",props,value.getBytes(UTF_8));
+            channels.get(host).basicPublish("","notifications",props,value.getBytes(UTF_8));
             return true;
         }catch(Exception e){throw new IllegalStateException(e);}
     }
-    void messages()throws Exception{
+    void messages(String host)throws Exception{
         ConnectionFactory factory=new ConnectionFactory();
-        factory.setHost("queue");factory.setUsername("lab");factory.setPassword("local-lab");
+        factory.setHost(host);factory.setUsername("lab");factory.setPassword("local-lab");
         var connection=factory.newConnection();
-        channel=connection.createChannel();
+        Channel channel=connection.createChannel();
+        channels.put(host,channel);
         channel.queueDeclare("dead",true,false,false,null);
         channel.queueDeclare("notifications",true,false,false,Map.of("x-dead-letter-exchange","","x-dead-letter-routing-key","dead"));
-        if(!name.equals("worker"))return;
+        if(!role.equals("worker"))return;
         Channel consumer=connection.createChannel();
         consumer.basicQos(32);
         consumer.basicConsume("notifications",false,(tag,msg)->{
             String body=new String(msg.getBody(),UTF_8);
             long seq=msg.getEnvelope().getDeliveryTag();
-            count("consumed");
+            count("consumed");count("from_"+host);
             try{
                 var ids=Arrays.stream(body.split(",")).mapToInt(Integer::parseInt).toArray();
                 if(ids[1]==0){
-                    for(int i=1;i<=ids[2];i++)publish(ids[0]+","+i+",0",0);
+                    for(int i=1;i<=ids[2];i++)publish(host,ids[0]+","+i+",0",0);
                 }else deliver(ids[0],ids[1]);
                 consumer.basicAck(seq,false);
             }catch(Exception e){
                 int tries=(Integer)msg.getProperties().getHeaders().get("tries");
-                if(tries<3){count("retry");publish(body,tries+1);consumer.basicAck(seq,false);}
+                if(tries<3){count("retry");publish(host,body,tries+1);consumer.basicAck(seq,false);}
                 else{count("dead");consumer.basicReject(seq,false);}
             }
         },tag->{});
     }
     void photos()throws Exception{
-        if(has("store")){
-            objects=MinioClient.builder().endpoint("http://store:9000").credentials("lunchlab","local-lab-photos").build();
+        for(String host:routes.stores()){
+            MinioClient objects=MinioClient.builder().endpoint("http://"+host+":9000").credentials("lunchlab","local-lab-photos").build();
+            stores.put(host,objects);
             if(!objects.bucketExists(BucketExistsArgs.builder().bucket("lunch").build())){
                 try{objects.makeBucket(MakeBucketArgs.builder().bucket("lunch").build());}
                 catch(io.minio.errors.ErrorResponseException e){if(!objects.bucketExists(BucketExistsArgs.builder().bucket("lunch").build()))throw e;}
@@ -291,9 +335,9 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
             Graphics2D g=small.createGraphics();g.drawImage(img,0,0,320,200,null);g.dispose();img=small;
         }
         var buf=new ByteArrayOutputStream();ImageIO.write(img,"jpg",buf);byte[] data=buf.toByteArray();
-        if(objects!=null)objects.putObject(PutObjectArgs.builder().bucket("lunch").object("menu.jpg")
+        for(var objects:stores.values())objects.putObject(PutObjectArgs.builder().bucket("lunch").object("menu.jpg")
             .stream(new ByteArrayInputStream(data),data.length,-1).contentType("image/jpeg").build());
-        else db().update("insert into images values(1,?) on conflict(id) do update set data=excluded.data",data);
+        if(stores.isEmpty())db().update("insert into images values(1,?) on conflict(id) do update set data=excluded.data",data);
     }
     @PostMapping("/photo") String upload(@RequestBody byte[] data)throws Exception{
         if(data.length>6_000_000)throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE);
@@ -302,8 +346,10 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
         savePhoto(img);return "已上传";
     }
     @GetMapping(value="/photo",produces="image/jpeg") byte[] photo(){
-        if(objects==null)return call("db","读取照片",()->db().queryForObject("select data from images where id=1",byte[].class));
-        return call("store","下载照片",()->{
+        if(stores.isEmpty())return call(primary(),"读取照片",()->db().queryForObject("select data from images where id=1",byte[].class));
+        String host=rotate("store",routes.stores());
+        return call(host,"下载照片",()->{
+            var objects=stores.get(host);
             try(var obj=objects.getObject(GetObjectArgs.builder().bucket("lunch").object("menu.jpg").build())){
                 return obj.readAllBytes();
             }catch(Exception e){throw new IllegalStateException(e);}
@@ -311,9 +357,10 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
     }
     @GetMapping("/restaurants") String restaurants(){return "面馆 4.7 · 火锅 4.5 · 轻食 4.6";}
     String fetch(){
-        return call("menu","获取餐厅",()->{
+        String host=rotate("menu",routes.menus());
+        return call(host,"获取餐厅",()->{
             try{
-                var req=HttpRequest.newBuilder(URI.create("http://menu:8080/restaurants"))
+                var req=HttpRequest.newBuilder(URI.create("http://"+host+":8080/restaurants"))
                     .timeout(Duration.ofSeconds(has("breaker")?1:4)).build();
                 var res=client.send(req,HttpResponse.BodyHandlers.ofString());
                 if(res.statusCode()!=200)throw new IOException();
@@ -323,7 +370,7 @@ public class Lunch implements WebMvcConfigurer, ApplicationRunner {
     }
     String fallback(){count("fallback");return "面馆 · 火锅 · 轻食（评分暂不可用）";}
     @GetMapping("/menu") String menu()throws InterruptedException{
-        if(!has("menu"))return restaurants();
+        if(routes.menus().isEmpty())return restaurants();
         if(!has("breaker"))return fetch();
         long deadline=openUntil.get();
         boolean probe=deadline>0;

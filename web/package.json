@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "vue-tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test test/routes.test.mjs",
     "dev": "vite"
   },
   "dependencies": {

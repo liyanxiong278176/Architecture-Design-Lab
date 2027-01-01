@@ -3,7 +3,7 @@ import { scenario } from 'k6/execution'
 
 const users = Number(__ENV.USERS),
   mode = __ENV.MODE,
-  base = 'http://' + __ENV.ENTRY
+  entries = JSON.parse(__ENV.ENTRIES)
 const concurrency = Number(__ENV.CONCURRENCY),
   seconds = Number(__ENV.SECONDS)
 export const options = {
@@ -18,6 +18,9 @@ export const options = {
 }
 
 function request(uid, method, path, hot = false) {
+  const edge = entries[scenario.iterationInTest % entries.length]
+  const target = edge.split('-')[1]
+  const base = 'http://' + target + (target.startsWith('api') ? ':8080' : '')
   console.log('S ' + uid)
   const res = http.request(method, base + path, null, { timeout: '60s' })
   console.log(
@@ -29,6 +32,7 @@ function request(uid, method, path, hot = false) {
       res.headers['X-Instance'] || '-',
       res.headers['X-Cache'] || '-',
       Number(res.headers['Content-Length'] || 0),
+      edge,
     ].join(' '),
   )
 }
@@ -41,7 +45,7 @@ export default function () {
   const q = '?g=' + g + '&uid=' + uid
   if (mode === 'close') return request(1, 'POST', '/close?g=6&members=' + Math.min(users, 10000))
   if (mode === 'photo') return request(uid, 'GET', '/photo')
-  if (mode === 'menu') return request(uid, 'GET', '/menu')
+  if (mode === 'menu' || mode === 'restaurants') return request(uid, 'GET', '/menu')
   if (mode === 'session') return request(uid, 'GET', '/session' + q)
   if (mode === 'repeat' || mode === 'vote' || (mode === 'mixed' && i % 5 === 0)) {
     const path = '/vote' + q + '&choice=' + (1 + (i % 3)) + '&token=' + __ENV.RUN + '-' + i

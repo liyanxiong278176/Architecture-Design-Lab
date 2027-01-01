@@ -2,6 +2,7 @@
 
 import base64
 import collections
+from contextlib import closing
 import datetime
 import json
 import math
@@ -18,6 +19,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 import engine as e
+import capacity
+import topology as graph
 
 HOST = "127.0.0.1"
 PORT = 18765
@@ -45,7 +48,7 @@ def db():
 
 
 def save(kind, title, item):
-    with db() as con:
+    with closing(db()) as con, con:
         now = datetime.datetime.now().strftime("%m-%d %H:%M:%S")
         key = con.execute(
             "insert into items(kind,title,data,created) values(?,?,?,?)",
@@ -69,33 +72,18 @@ def event(text):
 
 
 def entry():
-    return "lb" if "lb" in state["active"]["nodes"] else "api"
+    p = state["active"]
+    return (graph.instances(p, "lb") or graph.instances(p, "api"))[0]
 
 
 def same(a, b):
-    return a and all(set(a[k]) == set(b[k]) for k in ["nodes", "options", "edges"])
+    return a and b and graph.runtime_key(a) == graph.runtime_key(b)
 
 
 def fault(node, action):
     with CONTROL:
         p = state["active"]
-        if (
-            not p
-            or node not in p["nodes"]
-            or node
-            not in {
-                "api",
-                "api2",
-                "redis",
-                "menu",
-                "worker",
-                "db",
-                "shard",
-                "replica",
-                "queue",
-                "store",
-            }
-        ):
+        if not p or node not in p["nodes"] or graph.kind(node) in ("load", "lb"):
             raise ValueError("当前方案没有该组件")
         faults = state["faults"].copy()
         if action == "recover":
@@ -110,11 +98,11 @@ def fault(node, action):
             faults.pop(node)
         elif node in faults:
             raise ValueError("先恢复该组件")
-        elif action == "cpu" and node in ["api", "api2"]:
+        elif action == "cpu" and graph.kind(node) == "api":
             cpu(node, 0.15)
             faults[node] = action
         elif action == "pause" or (
-            action == "stop" and node in {"api", "api2", "worker", "menu"}
+            action == "stop" and graph.kind(node) in {"api", "worker", "menu"}
         ):
             if action == "stop":
                 e.compose("stop", "-t", "2", node)
@@ -164,9 +152,7 @@ def metrics():
 
 def traces(since):
     out = []
-    for host in ["api", "api2"]:
-        if host not in state["active"]["nodes"]:
-            continue
+    for host in graph.instances(state["active"], "api"):
         try:
             raw = json.loads(
                 e.get(
@@ -269,8 +255,10 @@ class Sample:
                     self.start = time.monotonic()
                 self.users.add(int(parts[1]))
                 self.inflight += 1
-            elif len(parts) == 7 and parts[0] == "E":
-                _, status, ms, hot, instance, cache, size = parts
+            elif len(parts) in (7, 8) and parts[0] == "E":
+                _, status, ms, hot, instance, cache, size, *edge = parts
+                if edge:
+                    self.events[edge[0]] += 1
                 self.inflight -= 1
                 self.end = time.monotonic()
                 self.latencies.append(float(ms))
@@ -292,7 +280,9 @@ def start_load(cfg, container):
         CONCURRENCY=cfg["concurrency"],
         SECONDS=cfg["seconds"],
         MODE=cfg["scenario"],
-        ENTRY="lb" if entry() == "lb" else "api:8080",
+        ENTRIES=json.dumps(
+            [edge for edge in state["active"]["edges"] if edge.startswith("load")]
+        ),
         RUN=uuid.uuid4().hex,
     )
     args = [
@@ -364,6 +354,8 @@ def run(cfg, label, p):
     prev_t = time.monotonic()
     prev_n = 0
     prev_metrics = baseline
+    prev_events = collections.Counter()
+    menus = graph.instances(p, "menu")
     injected = False
     deadline = time.monotonic() + cfg["seconds"] + 120
     try:
@@ -377,16 +369,16 @@ def run(cfg, label, p):
                     raise RuntimeError("k6 未完成请求 " + " ".join(sample.log))
                 time.sleep(1.3)
             elapsed = time.monotonic() - sample.start if sample.start else 0
-            if cfg["scenario"] == "menu" and "menu" in p["nodes"] and not ending:
+            if cfg["scenario"] == "menu" and menus and not ending:
                 if not injected and elapsed >= cfg["seconds"] * 0.2:
-                    fault("menu", "pause")
+                    fault(menus[0], "pause")
                     injected = True
                 if (
                     injected
                     and elapsed >= cfg["seconds"] * 0.7
-                    and "menu" in state["faults"]
+                    and menus[0] in state["faults"]
                 ):
-                    fault("menu", "recover")
+                    fault(menus[0], "recover")
             now = time.monotonic()
             n = len(sample.latencies)
             dt = max(now - prev_t, 0.001)
@@ -403,31 +395,34 @@ def run(cfg, label, p):
                 ]
                 return sum(hits) if hits else None
 
+            def by_type(t):
+                values = [total(n) for n in graph.instances(p, t)]
+                return (
+                    sum(v for v in values if v is not None)
+                    if any(v is not None for v in values)
+                    else None
+                )
+
             edges = {}
+            events = sample.events.copy()
             for edge in p["edges"]:
                 src, target = edge.split("-")
-                if src == "load":
-                    value = (n - prev_n) / dt
-                else:
-                    key = (
-                        target + "-request"
-                        if src == "lb"
-                        else "worker-consumed"
-                        if src == "queue"
-                        else edge
-                    )
-                    value = (
-                        max(0, current[key] - prev_metrics.get(key, 0)) / dt
-                        if key in current
-                        else None
-                    )
-                if ending and sample.start and sample.end:
-                    span = max(0.001, sample.end - sample.start)
-                    if src == "load":
-                        value = n / span
-                    elif key in current:
-                        value = max(0, current[key] - baseline.get(key, 0)) / span
+                key = edge
+                now_counts, old_counts = current, prev_metrics
+                if graph.kind(src) == "load":
+                    now_counts, old_counts = events, prev_events
+                elif graph.kind(src) in ("lb", "queue"):
+                    key = target + "-from_" + src
+                value = None
+                if key in now_counts:
+                    if ending and sample.start and sample.end:
+                        value = max(0, now_counts[key] - baseline.get(key, 0)) / max(
+                            0.001, sample.end - sample.start
+                        )
+                    else:
+                        value = max(0, now_counts[key] - old_counts.get(key, 0)) / dt
                 edges[edge] = round(value, 1) if value is not None else None
+            prev_events = events
             times = sorted(sample.latencies[:n])
             duration = (sample.end - sample.start) if ending else elapsed
             data["stats"] = dict(
@@ -448,10 +443,12 @@ def run(cfg, label, p):
                 hits=total("hit"),
                 fallback=total("fallback"),
                 retry=total("retry"),
-                db=total("db"),
-                reads=total("db"),
-                replica=total("replica"),
-                shard=total("shard"),
+                db=total(graph.instances(p, "db")[0]),
+                reads=by_type("db"),
+                replica=by_type("replica"),
+                shard=total(graph.instances(p, "db")[1])
+                if len(graph.instances(p, "db")) > 1
+                else None,
                 edgeHits=sample.events["HIT"],
                 consumed=total("consumed"),
             )
@@ -547,6 +544,12 @@ def start(body):
         plans = [("优化前", body["before"]), ("优化后", p)]
     for _, plan in plans:
         e.validate(plan)
+    if state["busy"]:
+        raise ValueError("实验正在运行")
+    budget = capacity.measure(e.PROJECT, True)
+    for _, plan in plans:
+        if kind == "compare" or body.get("reset") or not same(state["active"], plan):
+            capacity.guard(plan["nodes"], budget)
     cfg = body.get("config", {})
     if kind != "apply":
         for key, cap in dict(users=1000000, concurrency=500, seconds=300).items():
@@ -576,6 +579,15 @@ def start(body):
 
 
 def action(op, b):
+    if op == "draft":
+        result = graph.edit(
+            b["plan"], b.get("action", ""), b.get("node", ""), b.get("value")
+        )
+        if b.get("action") == "add":
+            result["capacity"] = capacity.guard(
+                result["plan"]["nodes"], capacity.measure(e.PROJECT)
+            )
+        return result
     if op == "run":
         start(b)
         return True
@@ -583,20 +595,19 @@ def action(op, b):
         stop.set()
         return True
     if op == "save":
-        if set(b["plan"]["nodes"]) - set(e.MODELS):
-            raise ValueError("草稿中存在未知节点")
+        graph.check_shape(b["plan"])
         return save("plan", b["title"], dict(plan=b["plan"]))
     if op == "delete":
-        with db() as conn:
+        with closing(db()) as conn, conn:
             conn.execute("delete from items where id=?", (int(b["id"]),))
         return True
     if op == "list":
-        with db() as conn:
+        with closing(db()) as conn:
             return conn.execute(
                 "select id,kind,title,created from items order by id desc"
             ).fetchall()
     if op == "open":
-        with db() as conn:
+        with closing(db()) as conn:
             return json.loads(
                 conn.execute(
                     "select data from items where id=?", (int(b["id"]),)
@@ -676,6 +687,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self.valid():
             return self.send_error(403)
+        if self.path in ("/api/capacity", "/api/capacity?refresh=1"):
+            return self.output(capacity.measure(e.PROJECT, refresh="?" in self.path))
         if self.path == "/api/catalog":
             return self.output(e.catalog())
         if self.path == "/api/state":
@@ -711,6 +724,13 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     address = f"http://{HOST}:{PORT}"
     server = ThreadingHTTPServer((HOST, PORT), Handler)
+    import migration
+    try:
+        expansion = ThreadingHTTPServer((HOST, migration.PORT), migration.Handler)
+    except OSError as exc:
+        print("扩容服务端口已被占用", exc, flush=True)
+    else:
+        threading.Thread(target=expansion.serve_forever, daemon=True).start()
     print("架构设计实验室", address, flush=True)
     if not os.getenv("LAB_NO_BROWSER"):
         webbrowser.open(address)

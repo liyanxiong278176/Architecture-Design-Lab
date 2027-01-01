@@ -2,6 +2,7 @@
 
 import json
 import time
+from urllib.error import HTTPError
 
 import engine as e
 
@@ -28,9 +29,21 @@ def test_plan(stage, p):
         )
         assert audit()["mine"] == 1
     if "replica" in env:
+        # A later lesson inherits throttling. Use separate readers to test replication.
         for g in range(1, 12):
-            print(g, call(f"/results?g={g}&uid=222"))
-        assert "replica" in e.get("api", "/metrics").decode()
+            print(g, call(f"/results?g={g}&uid={222 + g}"))
+        assert any(
+            "replica" in e.get(n, "/metrics").decode() for n in e.instances(p, "api")
+        )
+    if "limit" in env:
+        for _ in range(20):
+            try:
+                call("/results?g=1&uid=87654")
+            except HTTPError as err:
+                assert err.code == 429
+                break
+        else:
+            raise AssertionError("Expected a rate-limited request")
     if "store" in env:
         image = call("/photo")
         assert image.startswith(b"\xff\xd8")
